@@ -1,4 +1,4 @@
-/* shinyhunt — static app, data saved in this browser (localStorage). */
+/* shinyhunt — static app. Data saves in this browser and can sync to a branch of a GitHub repo. */
 (() => {
 'use strict';
 
@@ -132,14 +132,154 @@ let S;
 function load() {
   try { S = JSON.parse(localStorage.getItem(KEY)); } catch (e) { S = null; }
   if (!S || typeof S !== 'object') S = {};
-  S.v = 1; S.hunts = S.hunts || []; S.shinies = S.shinies || [];
+  S.v = 1; S.hunts = S.hunts || []; S.shinies = S.shinies || []; S.deleted = S.deleted || {};
   S.settings = Object.assign({ forms: false, skipOld: false, lastGame: 'scarlet' }, S.settings || {});
   S.ui = Object.assign({ filter: 'all', gen: 0, q: '' }, S.ui || {});
 }
 let saveOk = true;
-function save() {
+// Each hunt/shiny/settings gets a `u` (last changed) time so devices can merge.
+const SNAP = new Map();
+const snapOf = x => { const { u, ...r } = x; return JSON.stringify(r); };
+function resnap() {
+  SNAP.clear();
+  for (const x of [...S.hunts, ...S.shinies]) SNAP.set(x.id, snapOf(x));
+  SNAP.set('#settings', snapOf(S.settings));
+}
+function stamp() {
+  const now = Date.now();
+  for (const x of [...S.hunts, ...S.shinies]) {
+    const j = snapOf(x);
+    if (SNAP.get(x.id) !== j) { if (SNAP.has(x.id) || !x.u) x.u = now; SNAP.set(x.id, j); }
+  }
+  const sj = snapOf(S.settings);
+  if (SNAP.get('#settings') !== sj) { S.settings.u = now; SNAP.set('#settings', sj); }
+}
+const tomb = id => { S.deleted[id] = Date.now(); };
+function persist() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); saveOk = true; }
   catch (e) { if (saveOk) toast('Could not save in this browser'); saveOk = false; }
+}
+function save() { stamp(); persist(); Sync.schedule(); }
+
+/* ---------- GitHub sync ---------- */
+const SKEY = 'shinyhunt.sync';
+const FILE = 'shinyhunt.json';
+const BRANCH = 'data';
+const guessRepo = () => { const m = location.hostname.match(/^([\w-]+)\.github\.io$/i); const seg = location.pathname.split('/').filter(Boolean)[0]; return m ? m[1] + '/' + (seg || m[1] + '.github.io') : ''; };
+const b64e = str => { const b = new TextEncoder().encode(str); let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(bin); };
+const b64d = str => new TextDecoder().decode(Uint8Array.from(atob(str.replace(/\s/g, '')), c => c.charCodeAt(0)));
+const ago = t => { const s = Math.round((Date.now() - t) / 1000); return s < 10 ? 'just now' : s < 60 ? s + 's ago' : s < 3600 ? Math.floor(s / 60) + 'm ago' : Math.floor(s / 3600) + 'h ago'; };
+class SyncError extends Error { }
+const Sync = {
+  cfg: null, sha: null, t: null, busy: false, again: false, last: 0, err: '', ready: false, branchOk: false,
+  load() { try { this.cfg = JSON.parse(localStorage.getItem(SKEY)); } catch (e) { this.cfg = null; } },
+  store() { try { this.cfg ? localStorage.setItem(SKEY, JSON.stringify(this.cfg)) : localStorage.removeItem(SKEY); } catch (e) { } },
+  async api(path, opts = {}, accept = 'application/vnd.github+json') {
+    let r;
+    try {
+      r = await fetch('https://api.github.com/repos/' + this.cfg.repo + path, Object.assign({ cache: 'no-store' }, opts, {
+        headers: { Authorization: 'Bearer ' + this.cfg.token, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', ...(opts.body ? { 'Content-Type': 'application/json' } : {}) },
+      }));
+    } catch (e) { throw new SyncError('Offline or GitHub unreachable — will retry'); }
+    if (r.status === 401) throw new SyncError('GitHub didn’t accept the token (it may have expired)');
+    return r;
+  },
+  async ensureBranch() {
+    if (this.branchOk) return;
+    const b = await this.api('/branches/' + BRANCH);
+    if (b.status === 404) {
+      const info = await (await this.api('')).json();
+      const head = await this.api('/git/ref/heads/' + encodeURIComponent(info.default_branch || 'main'));
+      if (!head.ok) throw new SyncError('Couldn’t find the repo’s main branch');
+      const sha = (await head.json()).object.sha;
+      const mk = await this.api('/git/refs', { method: 'POST', body: JSON.stringify({ ref: 'refs/heads/' + BRANCH, sha }) });
+      if (!mk.ok && mk.status !== 422) throw new SyncError('The token can’t write to this repo — it needs Contents: Read and write');
+    } else if (!b.ok) throw new SyncError('GitHub error ' + b.status);
+    this.branchOk = true;
+  },
+  async pull() {
+    await this.ensureBranch();
+    const r = await this.api('/contents/' + FILE + '?ref=' + BRANCH);
+    if (r.status === 404) { this.sha = null; return null; }
+    if (r.status === 403) throw new SyncError('The token can’t read this repo — check its Contents permission');
+    if (!r.ok) throw new SyncError('GitHub error ' + r.status);
+    const j = await r.json();
+    this.sha = j.sha;
+    let text = j.content && j.encoding === 'base64' ? b64d(j.content) : '';
+    if (!text && j.size) text = await (await this.api('/contents/' + FILE + '?ref=' + BRANCH, {}, 'application/vnd.github.raw+json')).text();
+    try { return text ? JSON.parse(text) : null; } catch (e) { throw new SyncError(FILE + ' in your data repo isn’t valid JSON'); }
+  },
+  merge(R) {
+    if (!R) return false;
+    const del = Object.assign({}, S.deleted);
+    for (const [id, t] of Object.entries(R.deleted || {})) if (!(del[id] >= t)) del[id] = t;
+    const mix = (a, b) => {
+      const m = new Map();
+      for (const x of [...a, ...b]) { if (!x || !x.id) continue; const c = m.get(x.id); if (!c || (x.u || 0) > (c.u || 0)) m.set(x.id, x); }
+      return [...m.values()].filter(x => !(del[x.id] >= (x.u || 0)));
+    };
+    const before = JSON.stringify([S.hunts, S.shinies, S.settings]);
+    S.hunts = mix(S.hunts, R.hunts || []).sort((a, b) => (a.created || 0) - (b.created || 0));
+    S.shinies = mix(S.shinies, R.shinies || []).sort((a, b) => (a.added || 0) - (b.added || 0));
+    if (R.settings && (R.settings.u || 0) > (S.settings.u || 0)) S.settings = Object.assign({}, S.settings, R.settings);
+    S.deleted = del;
+    resnap();
+    return JSON.stringify([S.hunts, S.shinies, S.settings]) !== before;
+  },
+  payload() { return { app: 'shinyhunt', v: 1, hunts: S.hunts, shinies: S.shinies, settings: S.settings, deleted: S.deleted }; },
+  async run() {
+    if (!this.cfg) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true; clearTimeout(this.t); this.paint('Syncing…');
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const R = await this.pull();
+        stamp();
+        const changed = this.merge(R);
+        persist();
+        if (changed) refreshView();
+        const mine = this.payload();
+        if (R && JSON.stringify([R.hunts, R.shinies, R.settings, R.deleted]) === JSON.stringify([mine.hunts, mine.shinies, mine.settings, mine.deleted])) { this.done(); return; }
+        const body = { message: 'Sync ' + new Date().toISOString(), content: b64e(JSON.stringify(Object.assign({ saved: new Date().toISOString() }, mine))), branch: BRANCH };
+        if (this.sha) body.sha = this.sha;
+        const r = await this.api('/contents/' + FILE, { method: 'PUT', body: JSON.stringify(body) });
+        if (r.ok) { this.sha = (await r.json()).content.sha; this.done(); return; }
+        if (r.status === 409 || r.status === 422) continue;
+        if (r.status === 403 || r.status === 404) throw new SyncError('The token can’t write to this repo — it needs Contents: Read and write');
+        throw new SyncError('GitHub error ' + r.status);
+      }
+      throw new SyncError('Another device kept saving at the same time — will retry');
+    } catch (e) {
+      this.err = e instanceof SyncError ? e.message : 'Sync failed — will retry';
+      this.paint();
+      clearTimeout(this.t); this.t = setTimeout(() => this.run(), 30000);
+    } finally {
+      this.busy = false;
+      if (this.again) { this.again = false; this.schedule(); }
+    }
+  },
+  done() { this.err = ''; this.last = Date.now(); this.paint(); },
+  schedule(ms = 3000) { if (!this.cfg || !this.ready) return; clearTimeout(this.t); this.t = setTimeout(() => this.run(), ms); },
+  text() { return !this.cfg ? '' : this.err ? this.err : this.busy ? 'Syncing…' : this.last ? 'Synced ' + ago(this.last) : 'Not synced yet'; },
+  paint(msg) {
+    const txt = msg || this.text();
+    $$('[data-sync]').forEach(el => { el.textContent = txt; el.classList.toggle('bad', !!this.err && !msg); });
+  },
+  start() {
+    this.load(); this.ready = true;
+    if (this.cfg) this.run();
+    document.addEventListener('visibilitychange', () => { if (!this.cfg) return; if (document.visibilityState === 'visible') this.run(); else if (this.t) this.run(); });
+    window.addEventListener('online', () => this.cfg && this.run());
+    window.addEventListener('focus', () => { if (this.cfg && Date.now() - this.last > 15000) this.run(); });
+    setInterval(() => { if (this.cfg && document.visibilityState === 'visible' && !this.busy) this.run(); }, 120000);
+    setInterval(() => this.paint(), 30000);
+  },
+};
+function refreshView() {
+  const a = document.activeElement;
+  if ((a && a.matches('input,textarea,select')) || !$('#sheet').hidden) return;
+  if (/^#(new|edit|log)/.test(location.hash)) return;
+  route();
 }
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
 
@@ -200,7 +340,7 @@ function viewHunts(view) {
   const have = vis.filter(e => own.has(e.k)).length;
   const recent = [...S.shinies].sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.added - a.added).slice(0, 5);
   view.innerHTML = `
-    <div class="brand"><img src="favicon.svg" alt="" width="28" height="28"><span>shinyhunt</span></div>
+    <div class="brand"><img src="favicon.svg" alt="" width="28" height="28"><span class="grow">shinyhunt</span>${Sync.cfg ? `<a href="#import" class="small muted" data-sync style="font-family:Inter,sans-serif;font-weight:400;text-decoration:none">${esc(Sync.text())}</a>` : ''}</div>
     <div class="between"><h1>Hunts</h1><a class="btn gold" href="#new">${icon('<path d="M12 5v14M5 12h14"/>')}New hunt</a></div>
     <div class="stats">
       <div><b>${active.length}</b><span>active</span></div>
@@ -333,7 +473,7 @@ function viewSetup(view, editId, presetKey) {
       S.hunts.push(n); save(); go('#hunt/' + n.id);
     }
   });
-  if (edit) $('#del').addEventListener('click', () => openConfirm('Delete this hunt? The count will be lost.', 'Delete', () => { S.hunts = S.hunts.filter(x => x.id !== edit.id); save(); go('#hunts'); }));
+  if (edit) $('#del').addEventListener('click', () => openConfirm('Delete this hunt? The count will be lost.', 'Delete', () => { S.hunts = S.hunts.filter(x => x.id !== edit.id); tomb(edit.id); save(); go('#hunts'); }));
 }
 
 /* ---------- Counter ---------- */
@@ -600,7 +740,7 @@ function openDetail(k, redraw) {
   `);
   p.addEventListener('click', ev => {
     const d = ev.target.closest('[data-del]');
-    if (d) { S.shinies = S.shinies.filter(x => x.id !== d.dataset.del); save(); closeSheet(); redraw(); openDetail(k, redraw); }
+    if (d) { S.shinies = S.shinies.filter(x => x.id !== d.dataset.del); tomb(d.dataset.del); save(); closeSheet(); redraw(); openDetail(k, redraw); }
     if (ev.target.closest('#quick')) { S.shinies.push({ id: uid(), key: k, game: '', method: '', encounters: 0, date: '', added: Date.now(), source: 'quick' }); save(); closeSheet(); redraw(); toast(`${e.n} marked as owned`); }
   });
 }
@@ -683,9 +823,11 @@ function viewImport(view) {
     <div class="between"><h1>Import</h1></div>
     <div class="seg" id="itab" style="background:var(--card)">${[['paste', 'Paste list'], ['csv', 'CSV file'], ['grid', 'Tap grid']].map(([k, l]) => `<button data-t="${k}">${l}</button>`).join('')}</div>
     <div id="ibody" class="stack" style="gap:14px"></div>
+    <div class="label" style="margin-top:12px">Sync across devices</div>
+    <div class="card stack" id="synccard"></div>
     <div class="label" style="margin-top:12px">Backup</div>
     <div class="card stack">
-      <p class="small muted" style="margin:0">Everything is saved in this browser only. Export a backup file now and then, and use it to move your data to another device.</p>
+      <p class="small muted" style="margin:0">Download a copy of all your hunts and shinies, or restore from one. Restoring replaces what's here${Sync.cfg ? ' and on your synced devices' : ''}.</p>
       <div class="row"><button class="btn grow" id="exp">Export backup</button><label class="btn grow" for="restore">Restore backup</label><input id="restore" type="file" accept=".json,application/json" class="sr"></div>
     </div>
   `;
@@ -776,8 +918,52 @@ function viewImport(view) {
     });
   };
 
+  const drawSync = () => {
+    const c = $('#synccard');
+    if (Sync.cfg) {
+      c.innerHTML = `<div class="between"><div><div>Synced with <b>${esc(Sync.cfg.repo)}</b></div><div class="small muted" data-sync>${esc(Sync.text())}</div></div></div>
+        <div class="row"><button class="btn grow" id="snow">Sync now</button><button class="btn ghost grow" id="soff">Disconnect</button></div>
+        <p class="small muted" style="margin:0">Your token is saved in this browser only. Disconnecting removes it here and keeps your data.</p>`;
+      Sync.paint();
+      $('#snow').addEventListener('click', () => Sync.run());
+      $('#soff').addEventListener('click', () => openConfirm('Stop syncing on this device? Your data stays here and in your repo.', 'Disconnect', () => { Sync.cfg = null; Sync.branchOk = false; Sync.store(); clearTimeout(Sync.t); toast('Disconnected'); drawSync(); }));
+      return;
+    }
+    c.innerHTML = `<p class="small muted" style="margin:0">Save your hunts and shinies to this site's GitHub repo so every device you use stays in sync. They go on a separate <b>data</b> branch, so saving never rebuilds the site.</p>
+      <details><summary class="small" style="cursor:pointer">How to set it up</summary>
+        <ol class="small muted" style="margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px">
+          <li>On GitHub, go to Settings → Developer settings → Personal access tokens → <b>Fine-grained tokens</b> → Generate new token.</li>
+          <li>Repository access: <b>Only select repositories</b> → pick this site's repo.</li>
+          <li>Permissions → Repository permissions → <b>Contents: Read and write</b>. Nothing else is needed.</li>
+          <li>Generate it, copy it, and paste it below. Do the same on each device. The same token works everywhere.</li>
+        </ol>
+        <p class="small muted" style="margin:8px 0 0">If the repo is public, anyone who opens it can see your shiny list.</p></details>
+      <label class="f">Repo<input id="srepo" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="username/shinyhunt" value="${esc(guessRepo())}"></label>
+      <label class="f">Fine-grained token<input id="stok" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></label>
+      <div class="small bad" id="serr"></div>
+      <button class="btn gold" id="sgo">Connect</button>`;
+    $('#sgo').addEventListener('click', async () => {
+      const repo = $('#srepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$|\/$/g, '');
+      const token = $('#stok').value.trim();
+      const err = m => { $('#serr').textContent = m; $('#sgo').disabled = false; $('#sgo').textContent = 'Connect'; };
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return err('Enter the repo as username/repo-name');
+      if (!token) return err('Paste your token');
+      $('#sgo').disabled = true; $('#sgo').textContent = 'Checking…'; $('#serr').textContent = '';
+      Sync.cfg = { repo, token };
+      try {
+        const r = await Sync.api('');
+        if (r.status === 404) throw new SyncError('Can’t find that repo, or the token doesn’t have access to it');
+        if (!r.ok) throw new SyncError('GitHub error ' + r.status);
+        Sync.store(); Sync.branchOk = false;
+        toast('Connected — syncing now');
+        drawSync(); await Sync.run();
+      } catch (e) { Sync.cfg = null; err(e instanceof SyncError ? e.message : 'Couldn’t reach GitHub'); }
+    });
+  };
+  drawSync();
+
   $('#exp').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify({ app: 'shiny-hunt-tracker', exported: new Date().toISOString(), hunts: S.hunts, shinies: S.shinies, settings: S.settings }, null, 1)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify({ app: 'shinyhunt', exported: new Date().toISOString(), hunts: S.hunts, shinies: S.shinies, settings: S.settings }, null, 1)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `shinyhunt-backup-${today()}.json`;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   });
@@ -786,7 +972,13 @@ function viewImport(view) {
     let d; try { d = JSON.parse(await f.text()); } catch (err) { toast('That file is not a backup'); return; }
     if (!d || !Array.isArray(d.shinies) || !Array.isArray(d.hunts)) { toast('That file is not a backup'); return; }
     openConfirm(`Replace everything here with this backup (${d.shinies.length} shinies, ${d.hunts.length} hunts)?`, 'Replace my data', () => {
-      S.hunts = d.hunts; S.shinies = d.shinies.filter(x => x && BY[x.key]); if (d.settings) Object.assign(S.settings, d.settings);
+      const now = Date.now();
+      const hunts = d.hunts.filter(x => x && x.id).map(x => Object.assign({}, x, { u: now }));
+      const shinies = d.shinies.filter(x => x && x.id && BY[x.key]).map(x => Object.assign({}, x, { u: now }));
+      const keep = new Set([...hunts, ...shinies].map(x => x.id));
+      for (const x of [...S.hunts, ...S.shinies]) if (!keep.has(x.id)) S.deleted[x.id] = now;
+      for (const id of keep) delete S.deleted[id];
+      S.hunts = hunts; S.shinies = shinies; if (d.settings) Object.assign(S.settings, d.settings, { u: now });
       save(); toast('Backup restored'); go('#dex');
     });
     ev.target.value = '';
@@ -801,8 +993,10 @@ fetch('data/dex.json').then(r => { if (!r.ok) throw new Error(r.status); return 
   BY = Object.fromEntries(DEX.map(e => [e.k, e]));
   buildLookup();
   S.hunts = S.hunts.filter(h => BY[h.key] && GAME[h.game]);
+  resnap();
   window.addEventListener('hashchange', route);
   route();
+  Sync.start();
 }).catch(() => {
   $('#view').innerHTML = '<p class="empty">Could not load the Pokédex data. If you opened index.html straight from your files, run it from GitHub Pages or a local web server instead.</p>';
 });
