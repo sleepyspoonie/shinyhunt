@@ -291,11 +291,34 @@ function visibleDex() {
   const { forms, skipOld } = S.settings;
   return DEX.filter(e => e.t === 0 || (forms && e.t === 1) || (forms && e.t === 2 && !(skipOld && e.g <= 4)));
 }
+/* Names for the form a species shows by default, so "Meadow Vivillon" or "Red Floette" finds the plain entry. */
+const REGIONAL = ['Kanto', 'Kantonian', 'Johto', 'Johtonian', 'Hoenn', 'Sinnoh', 'Sinnohan', 'Unova', 'Unovan', 'Kalos', 'Kalosian', 'Normal', 'Regular', 'Standard', 'Default', 'Base'];
+const DEFAULT_FORMS = {
+  25: [], 52: [], 128: [], 172: [],
+  201: ['A'], 351: ['Normal'], 386: ['Normal'], 412: ['Plant'], 413: ['Plant'], 421: ['Overcast'],
+  422: ['West', 'West Sea'], 423: ['West', 'West Sea'], 479: [], 483: ['Altered'], 484: ['Altered'], 487: ['Altered'],
+  492: ['Land'], 550: ['Red', 'Red Striped'], 555: ['Standard'], 585: ['Spring'], 586: ['Spring'],
+  641: ['Incarnate'], 642: ['Incarnate'], 645: ['Incarnate'], 905: ['Incarnate'], 646: [], 647: ['Ordinary'], 648: ['Aria'],
+  666: ['Meadow'], 669: ['Red'], 670: ['Red'], 671: ['Red'], 676: ['Natural'], 678: ['Male'],
+  710: ['Average', 'Medium'], 711: ['Average', 'Medium'], 718: ['50', '50%', 'Fifty'], 720: ['Confined'],
+  741: ['Baile'], 745: ['Midday'], 774: ['Red Meteor', 'Meteor'], 800: [], 801: [],
+  849: ['Amped'], 854: ['Phony'], 855: ['Phony'], 869: ['Vanilla Cream', 'Vanilla Cream Strawberry', 'Vanilla Cream Strawberry Sweet', 'Strawberry Sweet'],
+  875: ['Ice Face'], 877: ['Full Belly'], 888: ['Hero'], 889: ['Hero'], 892: ['Single Strike'], 893: [], 898: [],
+  901: [], 925: ['Family of Four'], 931: ['Green', 'Green Plumage'], 978: ['Curly'], 982: ['Two Segment'], 999: ['Chest'],
+  1012: ['Counterfeit'], 1013: ['Unremarkable'], 1017: ['Teal', 'Teal Mask'],
+};
+/* Words people put around a form name ("Meadow Pattern Vivillon", "Giratina (Altered Forme)") that the dex names leave out. */
+const FORM_FILLER = /\b(forme?|pattern|flower|style|mode|breed|plumage|color|colou?r|size|trim|cream|sweet|core|mask|cloak|appearance|variety|zone|stripe|striped|sea)\b/ig;
 function buildLookup() {
   const add = (k, e) => { if (!k) return; if (!LOOK.has(k)) LOOK.set(k, []); const a = LOOK.get(k); if (!a.includes(e)) a.push(e); };
+  const formIds = new Set(DEX.filter(e => e.t === 1).map(e => e.s));
   for (const e of DEX) {
     add(norm(e.n), e); add(norm(e.k), e);
     if (e.t === 0) { add(String(e.s), e); add(String(e.s).padStart(3, '0'), e); add(String(e.s).padStart(4, '0'), e); }
+    if (e.t === 0 && (formIds.has(e.s) || DEFAULT_FORMS[e.s])) {
+      const names = [...(DEFAULT_FORMS[e.s] || []), ...REGIONAL];
+      for (const f of names) for (const v of [f, f.replace(FORM_FILLER, '')]) { add(norm(v) + norm(e.n), e); add(norm(e.n) + norm(v), e); }
+    }
     if (e.t === 2) { const b = BY[String(e.s)]; add(norm(b.n) + 'female', e); add(norm(b.n) + 'f', e); }
   }
 }
@@ -764,12 +787,15 @@ function parseCSV(text) {
   return rows.map(r => r.map(c => c.trim())).filter(r => r.some(Boolean));
 }
 function matchMon(raw) {
-  let s = raw.trim(), female = false;
+  let s = raw.trim().replace(/!/g, ' exclamation').replace(/\?/g, ' question'), female = false;
+  const exact = LOOK.get(norm(s));
+  if (exact && exact.length === 1) return { status: 'ok', key: exact[0].k };
   if (/(♀|\bfemale\b|\(f\)|\bf$)/i.test(s)) { female = true; s = s.replace(/(♀|\bfemale\b|\(f\)|\bf$)/ig, '').trim(); }
   s = s.replace(/^#/, '').replace(/[♂]|\bmale\b/ig, '').trim();
   const n = norm(s);
   if (!n) return { status: 'none' };
   let hits = LOOK.get(n) || (/^\d+$/.test(n) ? LOOK.get(String(+n)) : null);
+  if (!hits) { const n2 = norm(s.replace(FORM_FILLER, ' ')); if (n2 && n2 !== n) hits = LOOK.get(n2); }
   if (!hits) {
     const c = DEX.filter(e => norm(e.n).includes(n));
     if (c.length === 1) hits = c;
